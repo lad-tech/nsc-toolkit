@@ -519,6 +519,19 @@ export class Service<E extends Emitter = Emitter> extends Root {
   }
 
   /**
+   * Ограничивает время жизни буферов и строки JSON этапом чтения, до ожидания обработчика.
+   */
+  private async readJsonRequest(request: http.IncomingMessage): Promise<unknown> {
+    const chunks: Buffer[] = [];
+
+    for await (const chunk of request) {
+      chunks.push(chunk);
+    }
+
+    return JSON.parse(Buffer.concat(chunks).toString());
+  }
+
+  /**
    *  Up HTTP server and start listen http routes
    */
   private async buildHTTPHandlers() {
@@ -600,12 +613,10 @@ export class Service<E extends Emitter = Emitter> extends Root {
           this.makeHttpSingleResponse(response, result);
           return;
         }
-        const requestDataRaw: Buffer[] = [];
-        for await (const data of request) {
-          requestDataRaw.push(data);
-        }
-        const requestData = Buffer.concat(requestDataRaw).toString();
-        const result = await this.handled(JSON.parse(requestData), Method, baggage, controller.signal);
+
+        const payload = await this.readJsonRequest(request);
+        const result = await this.handled(payload, Method, baggage, controller.signal);
+
         if (Method.settings.options?.useStream?.response && result.payload instanceof Readable) {
           await this.makeHttpStreamResponse(response, result as Message<Readable>);
           return;
