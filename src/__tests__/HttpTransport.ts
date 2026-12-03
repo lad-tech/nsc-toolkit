@@ -86,6 +86,112 @@ describe('HTTP transport lifecycle', () => {
     broker.request.mockClear();
   });
 
+  describe('JSON request bodies', () => {
+    const sendBody = (chunks: Buffer[]) => {
+      const address = addresses.get('Json')!;
+
+      return new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const request = http.request(
+          { host: address.ip, port: address.port, path: '/Json/run', method: 'POST' },
+          response => {
+            const read = async () => {
+              const data: Buffer[] = [];
+
+              for await (const chunk of response) data.push(chunk);
+
+              return { status: response.statusCode!, body: Buffer.concat(data).toString() };
+            };
+
+            read().then(resolve, reject);
+          },
+        );
+
+        request.on('error', reject);
+        Readable.from(chunks).pipe(request);
+      });
+    };
+
+    test.each(
+      [null, false, 0, '', ['текст', 42], { text: 'Привет 🌍', nested: { ok: true } }].map(payload => [payload]),
+    )('passes the parsed JSON value to the handler: %j', async payload => {
+      const handler = jest.fn(async (value: unknown) => ({ received: value }));
+
+      class Json extends BaseMethod {
+        static settings = settings();
+        public handler = handler;
+      }
+
+      await startService('Json', Json);
+
+      const body = Buffer.from(JSON.stringify(payload));
+      const chunks = Array.from(body, byte => Buffer.from([byte]));
+      const response = await sendBody(chunks);
+
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toEqual({ payload: { received: payload } });
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(handler).toHaveBeenCalledWith(payload, { signal: expect.any(AbortSignal) });
+    });
+
+    test.each(['', '{"unfinished":', 'undefined'])('preserves the error response for invalid JSON: %j', async body => {
+      const handler = jest.fn();
+
+      class Json extends BaseMethod {
+        static settings = settings();
+        public handler = handler;
+      }
+
+      const service = await startService('Json', Json);
+      const logError = jest.spyOn(service['logger'], 'error').mockImplementation(() => undefined);
+      const response = await sendBody([Buffer.from(body)]);
+      const error = logError.mock.calls[0][0] as SyntaxError;
+
+      expect(response.status).toBe(500);
+      expect(error).toBeInstanceOf(SyntaxError);
+      expect(JSON.parse(response.body)).toEqual({ payload: null, error: { message: error.message } });
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('preserves streaming responses after parsing JSON', async () => {
+      class Json extends BaseMethod {
+        static settings = settings();
+
+        public async handler(payload: { text: string }) {
+          return Readable.from([Buffer.from(payload.text)]);
+        }
+      }
+
+      await startService('Json', Json);
+
+      await expect(sendBody([Buffer.from('{"text":"Привет 🌍"}')])).resolves.toEqual({
+        status: 200,
+        body: 'Привет 🌍',
+      });
+    });
+
+    test('does not invoke the handler when the JSON upload is interrupted', async () => {
+      const handler = jest.fn();
+
+      class Json extends BaseMethod {
+        static settings = settings();
+        public handler = handler;
+      }
+
+      const service = await startService('Json', Json);
+      const readError = deferred<Error>();
+      jest.spyOn(service['logger'], 'error').mockImplementation(error => readError.resolve(error as Error));
+
+      const address = addresses.get('Json')!;
+      const request = http.request({ host: address.ip, port: address.port, path: '/Json/run', method: 'POST' });
+      request.on('error', () => undefined);
+      service['httpServer']!.once('request', incoming => incoming.once('data', () => request.destroy()));
+      request.write('{"unfinished":');
+
+      await expect(readError.promise).resolves.toMatchObject({ code: 'ECONNRESET' });
+      expect(handler).not.toHaveBeenCalled();
+    });
+  });
+
   test('rejects an already aborted call without discovery', async () => {
     const controller = new AbortController();
     controller.abort();
