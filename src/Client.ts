@@ -1,5 +1,4 @@
 import * as opentelemetry from '@opentelemetry/api';
-import Ajv from 'ajv';
 import { JsMsg, JSONCodec, Msg, Subscription, StringCodec, MsgHdrs } from 'nats';
 import { createHash } from 'node:crypto';
 import * as http from 'node:http';
@@ -29,6 +28,7 @@ import { StreamSingleMsgFetcher } from './StreamSingleMsgFetcher';
 import { Meter } from './Meter';
 import { createMethodContext } from './MethodContext';
 import { abortable } from './abortable';
+import { getValidator } from './getValidator';
 
 type RequestData = Record<string, unknown> | Readable;
 export class Client<E extends Emitter = Emitter> extends Root {
@@ -214,16 +214,10 @@ export class Client<E extends Emitter = Emitter> extends Root {
     return `${this.CACHE_SERVICE_KEY}:${subject}:${dataHash}`;
   }
 
-  private validate(data: any, schema: Record<string, unknown>) {
-    const ajv = new Ajv();
-    if (this.Ref) {
-      ajv.addSchema(this.Ref);
-    }
-
-    const requestValidator = ajv.compile(schema);
-    const valid = requestValidator(data);
-    if (!valid) {
-      throw new Error(JSON.stringify(requestValidator.errors));
+  private validate(data: unknown, schema: Record<string, unknown>) {
+    const validator = getValidator(schema, this.Ref);
+    if (!validator(data)) {
+      throw new Error(JSON.stringify(validator.errors));
     }
   }
 
