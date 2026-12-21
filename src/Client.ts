@@ -1,6 +1,6 @@
 import * as opentelemetry from '@opentelemetry/api';
 import Ajv from 'ajv';
-import { JsMsg, JSONCodec, Msg, Subscription, StringCodec, MsgHdrs } from 'nats';
+import { ErrorCode, JsMsg, JSONCodec, Msg, Subscription, StringCodec, MsgHdrs } from 'nats';
 import { createHash } from 'node:crypto';
 import * as http from 'node:http';
 import { EventEmitter, Readable } from 'node:stream';
@@ -59,12 +59,30 @@ export class Client<E extends Emitter = Emitter> extends Root {
     return this;
   }
 
+  private isDrainError(error: unknown) {
+    return (
+      error instanceof Error &&
+      'code' in error &&
+      error.code === ErrorCode.ConnectionDraining &&
+      this.broker.isDraining()
+    );
+  }
+
+  private async *pullMessages(fetcher: StreamSingleMsgFetcher) {
+    try {
+      for await (const event of fetcher) yield event;
+    } catch (error) {
+      if (!this.isDrainError(error)) throw error;
+    }
+  }
+
   private async startWatch(
     subscription: Subscription | StreamSingleMsgFetcher,
     listener: EventEmitter,
     eventName: string,
   ) {
-    for await (const event of subscription) {
+    const messages = subscription instanceof StreamSingleMsgFetcher ? this.pullMessages(subscription) : subscription;
+    for await (const event of messages) {
       if (!event) {
         continue;
       }
@@ -99,7 +117,10 @@ export class Client<E extends Emitter = Emitter> extends Root {
       const batch: Partial<EmitterStreamEvent<any>>[] = [];
       const baggages: Baggage[] = [];
 
-      const events = await fetcher.fetch();
+      const events = await fetcher.fetch().catch(error => {
+        if (!this.isDrainError(error)) throw error;
+      });
+      if (!events) return;
 
       for await (const event of events) {
         let data: unknown;

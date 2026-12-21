@@ -174,6 +174,7 @@ export interface ServiceOptions<E extends Emitter> {
   loggerOutputFormatter?: Logs.OutputFormatter;
   middleware?: ServiceMiddlewareOptions;
   gracefulShutdown?: {
+    beforeDrain?: GracefulShutdownAdditionalService[];
     additional?: GracefulShutdownAdditionalService[];
     timeout?: number;
   };
