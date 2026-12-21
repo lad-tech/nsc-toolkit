@@ -33,7 +33,6 @@ import { pipeline } from 'node:stream/promises';
 import { Logs } from '@lad-tech/toolbelt';
 import * as http from 'node:http';
 import * as os from 'node:os';
-import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { StreamManager } from './StreamManager';
 import { createMethodContext } from './MethodContext';
@@ -46,6 +45,8 @@ export class Service<E extends Emitter = Emitter> extends Root {
   private httpProbServer?: http.Server;
   protected httpPort?: number;
   protected ipAddress?: string;
+  private shutdown?: Promise<void>;
+  private rpcConsumers: Promise<void>[] = [];
   private subscriptions: Subscription[] = [];
   private httpMethods = new Map<string, Method>();
   private rootSpans = new Map<string, Span>();
@@ -733,13 +734,33 @@ export class Service<E extends Emitter = Emitter> extends Root {
     return { message: JSON.stringify(error) };
   }
 
+  private async consumeRequests(subscription: Subscription, Method: Method, isRace?: boolean) {
+    const pending = new Set<Promise<void>>();
+    for await (const message of subscription) {
+      const { payload, baggage } = JSONCodec<Message<unknown>>().decode(message.data);
+      const reply = this.handled(payload, Method, baggage)
+        .then(result => {
+          if (!isRace || result.payload) {
+            message.respond(this.buildMessage(result));
+          }
+        })
+        .catch(error => {
+          message.respond(this.buildMessage({ error: error.message }));
+        })
+        .finally(() => pending.delete(reply));
+      pending.add(reply);
+    }
+    // Subscription drain stops intake, but does not wait for async handlers to reply.
+    await Promise.all(pending);
+  }
+
   /**
    * Start service. Subscribe for subject and up http server
    */
   public async start() {
     const { methods } = this.options;
     try {
-      methods.forEach(async Method => {
+      methods.forEach(Method => {
         if (Method.settings.options?.useStream) {
           this.httpMethods.set(Method.settings.action, Method);
           return;
@@ -753,18 +774,7 @@ export class Service<E extends Emitter = Emitter> extends Root {
         const subscription = this.broker.subscribe(subject, queue);
 
         this.subscriptions.push(subscription);
-        for await (const message of subscription) {
-          const { payload, baggage } = JSONCodec<Message<unknown>>().decode(message.data);
-          this.handled(payload, Method, baggage)
-            .then(result => {
-              if (!isRace || result.payload) {
-                message.respond(this.buildMessage(result));
-              }
-            })
-            .catch(error => {
-              message.respond(this.buildMessage({ error: error.message }));
-            });
-        }
+        this.rpcConsumers.push(this.consumeRequests(subscription, Method, isRace));
       });
 
       if (this.httpMethods.size > 0) {
@@ -799,34 +809,51 @@ export class Service<E extends Emitter = Emitter> extends Root {
   /**
    * Correct finish all connections
    */
-  private async cleanupAndExit() {
+  private cleanupAndExit() {
+    this.shutdown ??= this.finishShutdown();
+    return this.shutdown;
+  }
+
+  private async shutdownStep(name: string, close: () => Promise<unknown>) {
+    const timeout = this.options.gracefulShutdown?.timeout || 1000;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const timeout = this.options.gracefulShutdown?.timeout || 1000;
-      this.logger.info('Closing Broker connection');
-      await Promise.race([this.broker.drain(), setTimeout(timeout)]);
-
-      if (this.httpServer) {
-        this.logger.info('Closing HTTP server');
-        const closeHttp = promisify(this.httpServer.close);
-        await Promise.race([closeHttp, setTimeout(timeout)]);
-      }
-
-      if (this.options.gracefulShutdown?.additional?.length) {
-        this.logger.info('Closing additional services');
-        for await (const service of this.options.gracefulShutdown?.additional) {
-          await Promise.race([service.close(), setTimeout(timeout)]);
-        }
-      }
-
-      if (this.httpProbServer) {
-        this.logger.info('Closing HTTP Prob server');
-        const closeHttp = promisify(this.httpProbServer.close);
-        await Promise.race([closeHttp, setTimeout(timeout)]);
-      }
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${timeout}ms`)), timeout);
+      });
+      await Promise.race([close(), deadline]);
     } catch (error) {
-      this.logger.error('Fail correct finish service', error);
+      this.logger.error(`Shutdown failed: ${name}`, error);
+    } finally {
+      clearTimeout(timer);
     }
+  }
 
+  private async stopRpc() {
+    if (this.broker.isUnion) return;
+    await Promise.all([
+      ...this.subscriptions.map(subscription => this.shutdownStep('subscription', () => subscription.drain())),
+      ...this.rpcConsumers.map(consumer => this.shutdownStep('RPC', () => consumer)),
+    ]);
+  }
+
+  private async finishShutdown() {
+    const { beforeDrain = [], additional = [] } = this.options.gracefulShutdown ?? {};
+    const http = this.httpServer;
+    const probe = this.httpProbServer;
+    await Promise.all([
+      this.stopRpc(),
+      http && this.shutdownStep('HTTP', () => promisify(http.close).call(http)),
+      ...beforeDrain.map(service => this.shutdownStep('beforeDrain', () => service.close())),
+    ]);
+
+    await this.shutdownStep('broker', () => this.broker.drain());
+    for (const service of additional) {
+      await this.shutdownStep('additional', () => service.close());
+    }
+    if (probe) {
+      await this.shutdownStep('probe', () => promisify(probe.close).call(probe));
+    }
     process.exit(0);
   }
 
